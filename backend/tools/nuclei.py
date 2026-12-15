@@ -39,7 +39,7 @@ class NucleiTool(BaseTool):
         rate_limit: int | None = None,
         **kwargs,
     ) -> list[str]:
-        cmd = [self.binary, "-json", "-silent", "-no-color"]
+        cmd = [self.binary, "-jsonl", "-silent", "-no-color"]
         if targets_file:
             cmd.extend(["-l", targets_file])
         if templates:
@@ -68,8 +68,10 @@ class NucleiTool(BaseTool):
         refs = info.get("reference") or data.get("reference")
         if isinstance(refs, list):
             refs = ", ".join(refs)
+        # nuclei v3 uses template-id (with hyphen); older used templateID
+        template_id = data.get("template-id") or data.get("templateID") or ""
         return {
-            "template_id": data.get("template-id") or data.get("templateID") or "",
+            "template_id": template_id,
             "template_name": info.get("name", ""),
             "severity": info.get("severity", "info"),
             "matcher_name": matcher,
@@ -87,20 +89,47 @@ class NucleiTool(BaseTool):
 # --- Template library management -------------------------------------------
 
 
-def _template_dir() -> Path:
-    return Path(_settings.nuclei_templates_dir)
+def _library_template_dirs() -> list[Path]:
+    """Nuclei's default template locations, most-specific first."""
+    return [
+        Path.home() / ".nuclei" / "templates",
+        Path.home() / ".local" / "share" / "nuclei" / "templates",
+        Path.home() / ".config" / "nuclei" / "templates",
+    ]
 
 
 def library_templates() -> list[dict]:
     """List templates in the default nuclei library (by relative path)."""
-    lib = Path.home() / ".local" / "share" / "nuclei" / "templates"
-    if not lib.exists():
-        lib = Path.home() / ".config" / "nuclei" / "templates"
     out: list[dict] = []
-    if lib.exists():
+    seen: set[str] = set()
+    for lib in _library_template_dirs():
+        if not lib.exists():
+            continue
         for p in sorted(lib.rglob("*.yaml")):
             rel = p.relative_to(lib).as_posix()
+            if rel in seen:
+                continue
+            seen.add(rel)
             out.append({"path": rel, "source": "library"})
+    return out
+
+
+def resolve_template_paths(templates: list[str]) -> list[str]:
+    """Convert relative library template paths to absolute ones.
+
+    Nuclei does not reliably resolve bare relative paths (like
+    ``http/misconfiguration/...yaml``) against the installed template
+    directory — a bad path is silently ignored. Absolute paths always work.
+    """
+    base = next((d for d in _library_template_dirs() if d.exists()), None)
+    out: list[str] = []
+    for p in templates:
+        if Path(p).is_absolute() or Path(p).exists():
+            out.append(p)
+        elif base is not None and (base / p).exists():
+            out.append(str(base / p))
+        else:
+            out.append(p)  # let nuclei report the bad one
     return out
 
 

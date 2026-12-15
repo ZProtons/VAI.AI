@@ -117,7 +117,8 @@ class LLMClient:
                 return content
             except (httpx.HTTPError, LLMError, KeyError, IndexError) as exc:
                 last_exc = exc
-                log.warning("LLM attempt %s failed: %s", attempt + 1, exc)
+                detail = str(exc) or repr(exc)
+                log.warning("LLM attempt %s failed (%s): %s", attempt + 1, type(exc).__name__, detail)
                 await asyncio.sleep(1.0 * (attempt + 1))
 
         raise LLMError(f"LLM request failed after retries: {last_exc}")

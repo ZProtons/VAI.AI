@@ -1,96 +1,89 @@
 """AI Template Selector.
 
 Picks the most relevant Nuclei templates from the local library based on the
-detected technology stack. Falls back to tech-to-category heuristics.
+detected technology stack. The LLM is shown a shortlist of *real, existing*
+candidate paths and asked to choose/rank a subset; if it returns nothing valid
+(the paths don't exist in the library) we fall back to the candidate shortlist
+itself. A deterministic heuristic builds that shortlist, so the pipeline works
+offline too.
 """
 from __future__ import annotations
 
 import logging
-import re
 
 from .client import LLMError, llm_client
 
 log = logging.getLogger(__name__)
 
-_PROMPT = """You are a Nuclei expert selecting vulnerability templates.
+# How many candidate paths to hand the LLM and how many to keep in the end.
+_MAX_CANDIDATES = 150
+_MAX_SELECTED = 60
+
+_PROMPT = """You are a Nuclei expert choosing vulnerability templates.
 
 Target technologies: {tech_stack}
 Services detected: {services}
 Interesting paths found: {paths}
-Available template categories: {template_list}
 
-Select the most relevant Nuclei templates for this target.
-Prioritize by likelihood of finding real vulnerabilities.
-Avoid templates irrelevant to the detected stack.
+Candidate Nuclei template paths that exist in the local library:
+{candidates}
+
+Select the most relevant templates for this target. Prioritize likelihood of
+finding real vulnerabilities; drop templates irrelevant to the detected stack.
+You may only choose paths from the candidate list above.
 
 Respond ONLY as JSON:
 {{
-  "selected_templates": [
-    "cves/2024/CVE-2024-XXXX.yaml",
-    "exposures/configs/...",
-    "vulnerabilities/..."
-  ],
-  "excluded_categories": ["wordpress", "joomla"],
+  "selected_templates": ["http/...", "http/..."],
   "rationale": "..."
 }}
 """
 
-# Tech keyword -> candidate template categories/paths.
-_TECH_CATEGORIES: list[tuple[list[str], list[str]]] = [
-    (["wordpress", "wp"], ["wordpress", "cves"]),
-    (["joomla"], ["joomla"]),
-    (["drupal"], ["drupal"]),
-    (["apache", "httpd"], ["technologies/apache", "exposures/configs"]),
-    (["nginx"], ["technologies/nginx", "exposures/configs"]),
-    (["iis"], ["technologies/iis", "exposures/configs"]),
-    (["php"], ["vulnerabilities/other", "exposures/configs", "cves"]),
-    (["jquery"], ["exposures", "vulnerabilities"]),
-    (["react", "vue", "angular"], ["exposures", "misconfiguration"]),
-    (["tomcat", "java", "spring"], ["vulnerabilities", "exposures/configs"]),
-    (["python", "django", "flask"], ["exposures", "vulnerabilities"]),
-    (["node", "express"], ["exposures", "vulnerabilities"]),
+# Tech keyword -> candidate template path prefixes (library-relative).
+_TECH_PREFIXES: list[tuple[list[str], list[str]]] = [
+    (["wordpress", "wp"], ["http/vulnerabilities/wordpress", "http/cves"]),
+    (["joomla"], ["http/vulnerabilities/joomla", "http/cves"]),
+    (["drupal"], ["http/vulnerabilities/drupal", "http/cves"]),
+    (["apache", "httpd"], ["http/misconfiguration", "http/exposures/configs"]),
+    (["nginx"], ["http/misconfiguration", "http/exposures/configs"]),
+    (["iis"], ["http/misconfiguration", "http/exposures/configs"]),
+    (["php"], ["http/vulnerabilities", "http/exposures/configs", "http/cves"]),
+    (["jquery", "javascript"], ["http/exposures", "http/misconfiguration"]),
+    (["react", "vue", "angular"], ["http/exposures", "http/misconfiguration"]),
+    (["tomcat", "java", "spring"], ["http/vulnerabilities", "http/exposures/configs"]),
+    (["python", "django", "flask"], ["http/exposures", "http/misconfiguration"]),
+    (["node", "express", "python"], ["http/exposures", "http/misconfiguration"]),
 ]
 
-_DEFAULT_CATEGORIES = [
-    "exposures/configs",
-    "exposures/cves",
-    "vulnerabilities",
-    "misconfiguration",
-    "technologies",
+# Baseline prefixes that are high-signal for any web target.
+_DEFAULT_PREFIXES = [
+    "http/misconfiguration",
+    "http/exposures",
+    "http/vulnerabilities/generic",
+    "http/default-logins",
 ]
 
 
-def _heuristic(tech: list, paths: list, template_list: list) -> dict:
-    """Pick template categories by tech keywords; cap the count."""
-    tech_lower = " ".join(t.lower() for t in tech)
-    categories: list[str] = []
-    for keywords, cats in _TECH_CATEGORIES:
+def _candidate_templates(template_list: list, tech: list, paths: list) -> list[str]:
+    """Build a shortlist of real library paths relevant to the target."""
+    tech_lower = " ".join(t.lower() for t in (tech or []))
+    prefixes: list[str] = []
+    for keywords, pfx in _TECH_PREFIXES:
         if any(k in tech_lower for k in keywords):
-            for c in cats:
-                if c not in categories:
-                    categories.append(c)
+            for p in pfx:
+                if p not in prefixes:
+                    prefixes.append(p)
+    for p in _DEFAULT_PREFIXES:
+        if p not in prefixes:
+            prefixes.append(p)
 
-    # Include generic categories as a baseline unless tech strongly suggests otherwise.
-    for c in _DEFAULT_CATEGORIES:
-        if c not in categories:
-            categories.append(c)
-
-    # Match category prefixes against the available library paths.
     selected: list[str] = []
-    for cat in categories:
-        matched = [t["path"] for t in template_list if t["path"].startswith(cat)]
-        if matched:
-            selected.append(matched[0])  # take a representative per category
-    # Cap for reasonable runtime.
-    selected = selected[:40]
-    return {
-        "selected_templates": selected,
-        "excluded_categories": [],
-        "rationale": (
-            f"Heuristic selection based on tech [{', '.join(tech[:8]) or 'unknown'}]; "
-            f"chose {len(selected)} representative templates."
-        ),
-    }
+    for pfx in prefixes:
+        matched = [t["path"] for t in template_list if t["path"].startswith(pfx)]
+        selected.extend(matched)
+        if len(selected) >= _MAX_CANDIDATES:
+            break
+    return selected[:_MAX_CANDIDATES]
 
 
 def available_categories(template_list: list) -> list[str]:
@@ -109,33 +102,40 @@ async def select_templates(
     paths: list | None = None,
     template_list: list | None = None,
 ) -> dict:
-    """Return {selected_templates, excluded_categories, rationale}."""
+    """Return {selected_templates, rationale, _source} of *valid* paths."""
     template_list = template_list or []
     tech = tech or []
     services = services or []
     paths = paths or []
 
-    cats = available_categories(template_list)
-    prompt = _PROMPT.format(
-        tech_stack=", ".join(tech[:50]) or "none",
-        services=", ".join(str(s) for s in services[:50]) or "none",
-        paths=", ".join(paths[:50]) or "none",
-        template_list=", ".join(cats[:100]) or "none",
-    )
-    try:
-        data = await llm_client.complete_json(prompt, temperature=0.1, max_tokens=1500)
-        if isinstance(data, dict):
-            selected = data.get("selected_templates") or []
-            if isinstance(selected, list):
-                # Keep only paths that actually exist in the library.
-                valid = {t["path"] for t in template_list}
-                data["selected_templates"] = [s for s in selected if s in valid][:60]
-                data.setdefault("excluded_categories", [])
-                data.setdefault("rationale", "")
-                data["_source"] = "llm"
-                return data
-    except LLMError as exc:
-        log.warning("template selector LLM failed (%s); using heuristic", exc)
-    plan = _heuristic(tech, paths, template_list)
-    plan["_source"] = "heuristic"
-    return plan
+    candidates = _candidate_templates(template_list, tech, paths)
+    valid = {c for c in candidates}
+
+    if candidates:
+        prompt = _PROMPT.format(
+            tech_stack=", ".join(tech[:50]) or "none",
+            services=", ".join(str(s) for s in services[:50]) or "none",
+            paths=", ".join(paths[:50]) or "none",
+            candidates="\n".join(candidates),
+        )
+        try:
+            data = await llm_client.complete_json(prompt, temperature=0.1, max_tokens=2000)
+            picked = data.get("selected_templates") or [] if isinstance(data, dict) else []
+            if isinstance(picked, list):
+                chosen = [p for p in picked if p in valid][:_MAX_SELECTED]
+                if chosen:
+                    return {
+                        "selected_templates": chosen,
+                        "rationale": (data.get("rationale") or "") if isinstance(data, dict) else "",
+                        "_source": "llm",
+                    }
+                # LLM returned nothing valid — fall back to the candidate shortlist.
+                log.info("LLM template selection invalid; using candidate shortlist")
+        except LLMError as exc:
+            log.warning("template selector LLM failed (%s); using candidates", exc)
+
+    return {
+        "selected_templates": candidates[:_MAX_SELECTED],
+        "rationale": "Candidate shortlist (heuristic/LLM unavailable or empty).",
+        "_source": "candidates" if candidates else "none",
+    }

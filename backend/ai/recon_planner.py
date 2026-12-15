@@ -80,6 +80,10 @@ async def plan_recon(target: str, profile: str = "quick") -> dict:
             data.setdefault("run_katana", _DEFAULT["run_katana"])
             data.setdefault("katana_depth", _DEFAULT["katana_depth"])
             data.setdefault("rationale", "")
+            # Backfill an empty tools list so recon always runs at least one
+            # tool (the LLM occasionally returns tools: []).
+            if not data.get("tools"):
+                data["tools"] = list(_DEFAULT["tools"])
             data["_source"] = "llm"
             return data
     except LLMError as exc:

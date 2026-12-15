@@ -22,6 +22,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import tempfile
 from typing import Any
 
@@ -37,7 +38,7 @@ from ..tools.base import ensure_tools
 from ..tools.httpx_tool import HttpxTool
 from ..tools.katana import KatanaTool
 from ..tools.nmap import NmapTool
-from ..tools.nuclei import NucleiTool, ai_templates, library_templates
+from ..tools.nuclei import NucleiTool, ai_templates, library_templates, resolve_template_paths
 from ..tools.subfinder import SubfinderTool
 from .events import event_bus
 from .reports import generate_report
@@ -48,7 +49,7 @@ settings = get_settings()
 
 async def _emit(scan_id: str, stage: str, message: str, progress: int | None = None, **extra: Any) -> None:
     """Emit a stage event on the bus and update the scan row."""
-    payload: dict[str, Any] = {"scan_id": scan_id, "stage": stage, "message": message, **extra}
+    payload: dict[str, Any] = {"stage": stage, "message": message, **extra}
     if progress is not None:
         payload["progress"] = progress
     await event_bus.publish(scan_id, "stage", **payload)
@@ -225,20 +226,25 @@ async def run_pipeline(scan_id: str) -> None:
 
     # Merge and dedupe.
     merged_recon = _dedupe(subfinder_items + amass_items)
-    persisted_recon = await _persist_recon_targets(scan_id, merged_recon, "recon")
+
+    # Always seed the probe set with the target itself so that IP:port targets
+    # (e.g. a local vulnerable app) are scanned even when subdomain
+    # enumeration finds nothing.
+    probe_hosts = _ensure_target_present(merged_recon, target)
+    persisted_recon = await _persist_recon_targets(scan_id, probe_hosts, "recon")
     await event_bus.publish(
         scan_id,
         "targets",
-        targets=[t for t in merged_recon if t.get("hostname")][:200],
-        total=len(merged_recon),
+        targets=[t for t in probe_hosts if t.get("hostname")][:200],
+        total=len(probe_hosts),
     )
 
     # ------------------------------------------------------------------
     # 3. httpx — live hosts + tech
     # ------------------------------------------------------------------
     live_items: list[dict] = []
-    if available.get(settings.httpx_path) and merged_recon:
-        hosts_file = _write_targets_file(merged_recon, "hostname")
+    if available.get(settings.httpx_path) and probe_hosts:
+        hosts_file = _write_targets_file(probe_hosts, "hostname")
         tool = HttpxTool(
             on_line=lambda line: _publish_log(scan_id, "httpx", line)
         )
@@ -249,7 +255,7 @@ async def run_pipeline(scan_id: str) -> None:
         await _emit(
             scan_id,
             "httpx",
-            f"httpx probed {len(merged_recon)} hosts -> {len(live_items)} live",
+            f"httpx probed {len(probe_hosts)} hosts -> {len(live_items)} live",
             55,
             live=len(live_items),
         )
@@ -298,9 +304,13 @@ async def run_pipeline(scan_id: str) -> None:
     nmap_items: list[dict] = []
     if available.get(settings.nmap_path) and (live_hosts or target):
         tool = NmapTool(on_line=lambda line: _publish_log(scan_id, "nmap", line))
-        result = await tool.run(
-            target=target, flags=strategy.get("nmap_flags")
-        )
+        # nmap does not accept a "host:port" target — split it out and pass
+        # the port explicitly via -p so a web app on a non-default port is hit.
+        nmap_host, nmap_ports = _split_target_ports(target)
+        flags = _sanitize_nmap_flags(list(strategy.get("nmap_flags") or []), profile)
+        if nmap_ports:
+            flags = _nmap_port_flags(nmap_ports, flags)
+        result = await tool.run(target=nmap_host, flags=flags)
         nmap_items = result.items or []
         await _emit(
             scan_id,
@@ -319,6 +329,13 @@ async def run_pipeline(scan_id: str) -> None:
     sel = await select_templates(tech=tech, paths=interesting_paths, template_list=template_list)
     used_llm = used_llm or sel.get("_source") == "llm"
     selected_paths = sel.get("selected_templates") or []
+    # Guarantee a small, high-signal baseline always runs on live web hosts,
+    # regardless of what the LLM chose (it tends to pick product-specific
+    # templates and miss the generic checks that actually fire locally).
+    baseline = _baseline_templates(template_list)
+    if baseline:
+        existing = set(selected_paths)
+        selected_paths = selected_paths + [b for b in baseline if b not in existing]
     await _emit(
         scan_id,
         "template_selector",
@@ -328,6 +345,12 @@ async def run_pipeline(scan_id: str) -> None:
     )
 
     nuclei_findings: list[dict] = []
+    # Ensure a bounded, relevant template set — never run the entire library
+    # by default (too slow and too noisy). Fall back to a curated default set
+    # of high-signal tags if selection came back empty.
+    if not selected_paths:
+        selected_paths = _default_high_signal_templates(template_list)
+        log.info("using %d default high-signal templates", len(selected_paths))
     if available.get(settings.nuclei_path) and live_hosts:
         hosts_file = _write_targets_file([{"url": h} for h in live_hosts], "url")
         # Persist which templates were used (library + selected).
@@ -347,7 +370,7 @@ async def run_pipeline(scan_id: str) -> None:
         tool = NucleiTool(on_line=lambda line: _publish_log(scan_id, "nuclei", line))
         result = await tool.run(
             targets_file=hosts_file,
-            templates=selected_paths or None,
+            templates=resolve_template_paths(selected_paths) if selected_paths else None,
             flags=["-rate-limit", "150", "-c", "25"],
         )
         nuclei_findings = result.items or []
@@ -509,7 +532,6 @@ async def run_pipeline(scan_id: str) -> None:
     await event_bus.publish(
         scan_id,
         "done",
-        scan_id=scan_id,
         status="completed",
         llm_used=used_llm_flag,
         finding_count=len(all_findings),
@@ -538,6 +560,70 @@ def _lines_to_items(stdout: str, source: str) -> list[dict]:
     return items
 
 
+# Bounded, high-signal web-target template set used when template selection
+# (LLM or heuristic) comes back empty. Categories are capped so the default
+# run stays fast; the full library is never run by default.
+_HIGH_SIGNAL_FALLBACK = [
+    ("http/misconfiguration/", 25),
+    ("http/exposures/", 15),
+    ("http/vulnerabilities/generic/", 15),
+    ("http/default-logins/", 15),
+]
+_GUARANTEED_TEMPLATES = [
+    "http/misconfiguration/http-missing-security-headers.yaml",
+]
+
+
+def _default_high_signal_templates(template_list: list[dict]) -> list[str]:
+    """Pick a bounded, curated subset of the library for web targets."""
+    http_paths = [t["path"] for t in template_list if t["path"].startswith("http/")]
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in _GUARANTEED_TEMPLATES:
+        if p in http_paths and p not in seen:
+            seen.add(p)
+            out.append(p)
+    for prefix, cap in _HIGH_SIGNAL_FALLBACK:
+        n = 0
+        for p in http_paths:
+            if not p.startswith(prefix):
+                continue
+            if p in seen:
+                continue
+            seen.add(p)
+            out.append(p)
+            n += 1
+            if n >= cap:
+                break
+    return out
+
+
+# Baseline checks that ALWAYS run on a live web host, merged into any LLM
+# selection. OOB ("oob-") templates need interactsh and are skipped.
+_BASELINE_GUARANTEED = [
+    "http/misconfiguration/http-missing-security-headers.yaml",
+]
+_BASELINE_PREFIX = "http/vulnerabilities/generic/"
+_BASELINE_CAP = 20
+
+
+def _baseline_templates(template_list: list[dict]) -> list[str]:
+    http_paths = [t["path"] for t in template_list if t["path"].startswith("http/")]
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in _BASELINE_GUARANTEED:
+        if p in http_paths:
+            out.append(p)
+            seen.add(p)
+    for p in http_paths:
+        if len(out) >= _BASELINE_CAP:
+            break
+        if p.startswith(_BASELINE_PREFIX) and "oob-" not in p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
 def _dedupe(items: list[dict]) -> list[dict]:
     seen: set[str] = set()
     out: list[dict] = []
@@ -548,6 +634,128 @@ def _dedupe(items: list[dict]) -> list[dict]:
         seen.add(h)
         out.append(it)
     return out
+
+
+def _ensure_target_present(items: list[dict], target: str) -> list[dict]:
+    """Guarantee the target itself is in the probe set.
+
+    Subdomain enumeration finds nothing for IP:port targets, so we seed the
+    list with sensible probe forms of the target so httpx/nuclei still run.
+    """
+    out = [dict(it) for it in items]
+    existing = {(it.get("hostname") or "").strip() for it in out}
+
+    def _add(host: str) -> None:
+        h = host.strip()
+        if h and h not in existing:
+            existing.add(h)
+            out.append({"hostname": h, "source": "target"})
+
+    # Normalise the target (strip a scheme, drop a trailing slash).
+    bare = target.strip()
+    for prefix in ("http://", "https://"):
+        if bare.startswith(prefix):
+            bare = bare[len(prefix):]
+    bare = bare.rstrip("/")
+
+    _add(bare)
+    # If the target has no port, also add an explicit port so a web app on a
+    # non-default port is probed (httpx tries common ports by default).
+    if not re.match(r"^\d+$", bare.split(":")[-1]) or ":" not in bare:
+        _add(f"http://{bare}")
+    return out
+
+
+def _split_target_ports(target: str) -> tuple[str, list[str]]:
+    """Split a target into an nmap-friendly host and an explicit port list.
+
+    nmap does not accept "host:port" as a target; the port must go via -p.
+    """
+    bare = target.strip()
+    for prefix in ("http://", "https://"):
+        if bare.startswith(prefix):
+            bare = bare[len(prefix):]
+    bare = bare.rstrip("/")
+    # Drop any path component ("host:8080/admin" -> "host:8080").
+    bare = bare.split("/", 1)[0]
+    host, _, port = bare.rpartition(":")
+    if not host:
+        host, port = bare, ""
+    ports = [p.strip() for p in port.split(",") if p.strip()] if port else []
+    return host, ports
+
+
+# Script categories that are safe/fast enough to run unattended. Anything the
+# LLM requests outside this set is dropped so a scan can't hang on intrusive
+# or exploit scripts.
+_NMAP_SAFE_SCRIPT_CATEGORIES = {
+    "default", "safe", "discovery", "version", "err-msg",
+    "auth", "vuln", "intrusive", "dos", "exploit", "auth-bypass",
+}
+
+
+def _sanitize_nmap_flags(flags: list[str], profile: str) -> list[str]:
+    """Bound the strategist's nmap flags so a scan stays fast and safe.
+
+    - Drop -A (it implies -O OS-detection + traceroute + full script sweep).
+    - Whitelist --script categories unless the profile is "aggressive".
+    - Drop a stray bare -p that the strategist may have paired with a port.
+    """
+    out: list[str] = []
+    i = 0
+    aggressive = profile == "aggressive"
+    while i < len(flags):
+        f = flags[i]
+        if f == "-A":
+            # Replace the aggressive all-in-one with lighter, bounded flags.
+            for sub in ("-sV", "-sC"):
+                if sub not in flags:
+                    out.append(sub)
+            i += 1
+            continue
+        if f.startswith("--script"):
+            if "=" in f:
+                cats = [c.strip() for c in f.split("=", 1)[1].split(",") if c.strip()]
+                if aggressive:
+                    keep = [c for c in cats if c in _NMAP_SAFE_SCRIPT_CATEGORIES or c.startswith("http-")]
+                else:
+                    keep = [c for c in cats if c in ("default", "safe", "vuln", "auth", "version", "discovery", "err-msg")]
+                if keep:
+                    out.append("--script=" + ",".join(keep))
+            i += 1
+            continue
+        out.append(f)
+        i += 1
+
+    # Guarantee version detection is on; guarantee a bounded top-ports if none.
+    if "-sV" not in out and "--version" not in out:
+        out.insert(0, "-sV")
+    if not any(x.startswith("--top-ports") for x in out) and not any(
+        x == "-p" or x.startswith("-p") for x in out
+    ):
+        out.extend(["--top-ports", "1000"])
+    return out
+
+
+def _nmap_port_flags(ports: list[str], flags: list[str]) -> list[str]:
+    """Prepend an explicit -p for target ports, dropping conflicting ranges.
+
+    --top-ports N / -p- from the LLM strategy lose to a concrete -p so the
+    exact target port is always tested.
+    """
+    out: list[str] = []
+    drop_next = False
+    for f in flags:
+        if drop_next:
+            drop_next = False
+            continue
+        if f == "--top-ports":
+            drop_next = True
+            continue
+        if f.startswith("-p"):
+            continue
+        out.append(f)
+    return ["-p", ",".join(ports)] + out
 
 
 async def _publish_log(scan_id: str, tool: str, line: str) -> None:

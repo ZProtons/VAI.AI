@@ -1,13 +1,71 @@
 """Application settings loaded from environment variables / .env file."""
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 from functools import lru_cache
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import model_validator
 
 # Repository root (parent of backend/)
 ROOT_DIR = Path(__file__).resolve().parent.parent
+
+
+def _version_probe_ok(candidate: str) -> bool:
+    """Return True if the candidate binary answers `-version` with rc=0.
+
+    This is what separates the real security tools from namesake binaries
+    (e.g. the pip-installed Python `httpx` HTTP client, which has no
+    `-version`/`-l` CLI flags).
+    """
+    try:
+        proc = subprocess.run(
+            [candidate, "-version"],
+            capture_output=True,
+            timeout=15,
+        )
+        return proc.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def resolve_tool(name: str, override: str = "") -> str:
+    """Pick the best binary for a security tool.
+
+    Order: an explicit env/.env override -> known install locations
+    (~/go/bin etc.) -> PATH. Each candidate is probed with `-version` so a
+    namesake binary earlier on PATH can never shadow the real tool.
+    """
+    override = (override or "").strip()
+    home = Path(os.path.expanduser("~"))
+
+    if override and override != name:
+        # User explicitly configured a path or alias — respect it.
+        expanded = Path(os.path.expanduser(override))
+        if expanded.is_file() and os.access(expanded, os.X_OK):
+            return str(expanded)
+        found = shutil.which(override)
+        if found:
+            return found
+        return override
+
+    candidates: list[str] = []
+    for d in ("go/bin", "bin", ".local/bin"):
+        c = home / d / name
+        if c.is_file():
+            candidates.append(str(c))
+    on_path = shutil.which(name)
+    if on_path:
+        candidates.append(on_path)
+
+    for c in candidates:
+        if _version_probe_ok(c):
+            return c
+    # Graceful degradation: keep the old behaviour (PATH or bare name).
+    return on_path or name
 
 
 class Settings(BaseSettings):
@@ -36,11 +94,13 @@ class Settings(BaseSettings):
     # OpenAI-compatible endpoint. Defaults to the local freellmapi proxy.
     llm_base_url: str = "http://localhost:3001/v1"
     llm_api_key: str = ""
-    llm_model: str = "glm-5.3-flash"
+    # "auto" routes to the fastest available model on this endpoint.
+    llm_model: str = "auto"
     # Model used for lightweight JSON-only decisions (falls back to llm_model).
-    llm_fast_model: str = "glm-5.3-flash"
-    llm_timeout_seconds: float = 120.0
-    llm_max_retries: int = 2
+    llm_fast_model: str = "auto"
+    # Bounded so the pipeline always falls back to heuristics if the LLM hangs.
+    llm_timeout_seconds: float = 45.0
+    llm_max_retries: int = 1
     # When True, never call the LLM; use the deterministic heuristic fallback.
     llm_offline: bool = False
 
@@ -71,6 +131,17 @@ class Settings(BaseSettings):
     @property
     def cors_origins_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @model_validator(mode="after")
+    def _resolve_tool_binaries(self) -> "Settings":
+        """Resolve each tool to the real security binary (see resolve_tool)."""
+        self.subfinder_path = resolve_tool("subfinder", self.subfinder_path)
+        self.amass_path = resolve_tool("amass", self.amass_path)
+        self.httpx_path = resolve_tool("httpx", self.httpx_path)
+        self.katana_path = resolve_tool("katana", self.katana_path)
+        self.nmap_path = resolve_tool("nmap", self.nmap_path)
+        self.nuclei_path = resolve_tool("nuclei", self.nuclei_path)
+        return self
 
     @property
     def ai_generated_dir(self) -> Path:

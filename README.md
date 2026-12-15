@@ -85,6 +85,25 @@ curl -X POST http://localhost:8000/api/scan \
 #   GET http://localhost:8000/api/reports/<scan_id>/html
 ```
 
+## CLI
+
+A command-line scanner runs the same pipeline directly (no web stack) and
+prints live stages, findings, and the report location:
+
+```bash
+python3 cli.py scan example.com --profile quick          # full run (LLM + heuristics fallback)
+python3 cli.py scan 127.0.0.1:8080 --profile quick --offline   # skip LLM, pure heuristics
+python3 cli.py scan 127.0.0.1:8080 --json                # emit full JSON at the end
+python3 cli.py list                                      # recent scans
+python3 cli.py show <scan_id>                            # stored scan state
+python3 cli.py report <scan_id>                          # regenerate the report
+```
+
+## Verification
+
+`verify/` contains an intentionally vulnerable local app plus an E2E check
+(`python3 verify/verify.py`). See `verify/README.md`.
+
 ## Docker
 
 ```bash

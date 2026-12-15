@@ -970,7 +970,14 @@ async def _run_lab_solver(
     # ------------------------------------------------------------------
     await _emit(scan_id, "lab_exploit", f"Running exploit verification for {lab_type}", 75)
     
-    template_path = save_template(exploit_template, name=f"lab-{lab_type}-proof", source="lab_solver")
+    # Derive a unique template name from the template's own id: line
+    # (all IDOR-variant cai.do labs share lab_type "idor" but have distinct template ids)
+    template_id_line = next(
+        (ln.split("id:", 1)[1].strip() for ln in exploit_template.splitlines()
+         if ln.strip().startswith("id:")),
+        f"lab-{lab_type}-proof",
+    )
+    template_path = save_template(exploit_template, name=template_id_line, source="lab_solver")
     log.info("Saved exploit template to %s", template_path)
     log.info("Template content: %s", exploit_template[:500])
     

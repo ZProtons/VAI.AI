@@ -1,4 +1,5 @@
 import { Link, NavLink, Outlet } from "react-router-dom";
+import { RubElHizb, CrescentStar } from "./Emblems";
 
 const nav = [
   { to: "/", label: "Dashboard" },
@@ -11,8 +12,15 @@ export default function Layout() {
       <header className="sticky top-0 z-10 border-b border-slate-800 bg-slate-950/90 backdrop-blur">
         <div className="max-w-5xl mx-auto px-4 py-3 flex items-center gap-6">
           <Link to="/" className="flex items-center gap-2">
-            <span className="text-lg font-bold text-white">VAI.AI</span>
-            <span className="text-xs text-cyan-400">AI Vulnerability Scanner</span>
+            {/* Rub el Hizb sigil with a crescent-star tucked in its corner */}
+            <span className="relative inline-block">
+              <RubElHizb className="w-7 h-7 text-red-500" strokeWidth={6} />
+              <CrescentStar className="absolute -bottom-0.5 -right-1 w-3 h-3 text-emerald-400" />
+            </span>
+            <span className="text-lg font-bold text-white tracking-wide">VAI.AI</span>
+            <span className="text-xs text-emerald-400 font-mono tracking-wider hidden sm:inline">
+              AI Vulnerability Scanner
+            </span>
           </Link>
           <nav className="flex gap-1 ml-auto">
             {nav.map((n) => (

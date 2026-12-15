@@ -42,6 +42,9 @@ export type Finding = {
   duplicate_of: string | null;
   ai_score: number | null;
   ai_processed: boolean;
+  extracted: Record<string, unknown> | string[] | null;
+  matcher_name: string | null;
+  raw: string | null;
 };
 
 export type Report = {

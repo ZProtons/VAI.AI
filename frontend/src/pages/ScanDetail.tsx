@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useMemo } from "react";
 import { Link, useParams } from "react-router-dom";
 import { getScan, reportUrl, stopScan } from "../api/client";
 import type { Scan } from "../api/types";
@@ -7,16 +7,41 @@ import { AIInsight } from "../components/AIInsight";
 import { TemplateViewer } from "../components/TemplateViewer";
 import { ReconMap } from "../components/ReconMap";
 import { ScanStatus } from "../components/ScanStatus";
+import { RubElHizb, CrescentStar } from "../components/Emblems";
 import { useScanResults } from "../hooks/useScanResults";
 import { useScanWebSocket } from "../hooks/useScanWebSocket";
+
+type Tab = "findings" | "targets" | "ai" | "lab" | "report";
 
 export default function ScanDetail() {
   const { id: rawId } = useParams<{ id: string }>();
   const id = rawId ?? null;
   const [scan, setScan] = useState<Scan | null>(null);
-  const [tab, setTab] = useState<"findings" | "targets" | "ai" | "report">("findings");
+  const [tab, setTab] = useState<Tab>("findings");
   const { data: results } = useScanResults(id, true);
   const ws = useScanWebSocket(id);
+
+  const findings = results?.findings ?? [];
+  const targets = results?.targets ?? [];
+  const done = scan?.status === "completed" || scan?.status === "failed" || scan?.status === "stopped";
+  const sevCount = (s: string) =>
+    findings.filter((f) => (f.ai_severity || f.severity || "info") === s).length;
+
+  const labFindings = useMemo(
+    () => findings.filter((f) => f.template_id.startsWith("lab-")),
+    [findings]
+  );
+  const hasLabFindings = labFindings.length > 0;
+
+  const tabs: Tab[] = useMemo(
+    () => {
+      const base: Tab[] = ["findings", "targets", "ai"];
+      if (hasLabFindings) base.push("lab");
+      base.push("report");
+      return base;
+    },
+    [hasLabFindings]
+  );
 
   // Poll the scan row to refresh progress/status when not using WS.
   useEffect(() => {
@@ -27,15 +52,16 @@ export default function ScanDetail() {
     return () => clearInterval(t);
   }, [id]);
 
+  // Only allow switching to "lab" tab if it exists
+  useEffect(() => {
+    if (tab === "lab" && !hasLabFindings) {
+      setTab("findings");
+    }
+  }, [tab, hasLabFindings]);
+
   if (!scan) {
     return <div className="text-slate-500">Loading scan…</div>;
   }
-
-  const findings = results?.findings ?? [];
-  const targets = results?.targets ?? [];
-  const done = scan.status === "completed" || scan.status === "failed" || scan.status === "stopped";
-  const sevCount = (s: string) =>
-    findings.filter((f) => (f.ai_severity || f.severity || "info") === s).length;
 
   return (
     <div>
@@ -55,6 +81,7 @@ export default function ScanDetail() {
           </div>
           <p className="text-sm text-slate-500 mt-0.5">
             {scan.id} · profile {scan.profile} · LLM {scan.llm_used ? "used" : "heuristic"}
+            {hasLabFindings && <span className="ml-2 px-2 py-0.5 rounded text-xs bg-purple-500/20 text-purple-300">Lab Solved</span>}
           </p>
         </div>
         {scan.status === "running" && (
@@ -97,7 +124,7 @@ export default function ScanDetail() {
 
       {/* Tabs */}
       <div className="flex gap-1 border-b border-slate-800 mb-4">
-        {(["findings", "targets", "ai", "report"] as const).map((t) => (
+        {tabs.map((t) => (
           <button
             key={t}
             onClick={() => setTab(t)}
@@ -107,7 +134,7 @@ export default function ScanDetail() {
                 : "border-transparent text-slate-500 hover:text-slate-300"
             }`}
           >
-            {t === "ai" ? "AI Insights" : t[0].toUpperCase() + t.slice(1)}
+            {t === "ai" ? "AI Insights" : t === "lab" ? "Lab Proof" : t[0].toUpperCase() + t.slice(1)}
           </button>
         ))}
       </div>
@@ -139,6 +166,32 @@ export default function ScanDetail() {
             <h2 className="text-sm font-semibold text-slate-300 mb-3">Generated Nuclei template</h2>
             <TemplateViewer events={ws.events} />
           </section>
+        </div>
+      )}
+
+      {tab === "lab" && hasLabFindings && (
+        <div className="space-y-4">
+          <div className="relative overflow-hidden rounded-lg border border-red-500/30 bg-black p-5">
+            <RubElHizb
+              className="absolute right-4 top-1/2 -translate-y-1/2 w-28 h-28 text-red-500/[0.08] animate-spin-slower"
+              strokeWidth={3}
+              centerDot={false}
+            />
+            <CrescentStar className="absolute right-6 top-6 w-4 h-4 text-emerald-400/60" />
+            <div className="flex items-center gap-3">
+              <RubElHizb className="w-8 h-8 text-red-500" strokeWidth={5} />
+              <div>
+                <h2 className="text-xl font-black tracking-[0.3em] text-white uppercase">
+                  Solution Accepted
+                </h2>
+                <p className="mt-1 font-mono text-[10px] tracking-[0.25em] text-emerald-400 uppercase">
+                  Lab solver // proof of exploitation · {labFindings.length} transmission
+                  {labFindings.length === 1 ? "" : "s"} captured
+                </p>
+              </div>
+            </div>
+          </div>
+          {labFindings.map((f) => <FindingCard key={f.id} finding={f} />)}
         </div>
       )}
 

@@ -7,3 +7,37 @@
     @apply bg-slate-950 text-slate-200 antialiased;
   }
 }
+
+/* ── Dossier animations ─────────────────────────────────────── */
+
+@keyframes spin-slower {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+/* The Rub el Hizb turns almost imperceptibly — like a dial that never rests. */
+.animate-spin-slower {
+  animation: spin-slower 40s linear infinite;
+}
+
+.animate-spin-slower-reverse {
+  animation: spin-slower 55s linear infinite reverse;
+}
+
+@keyframes pulse-glow {
+  0%, 100% { opacity: 1; text-shadow: 0 0 6px rgba(239, 68, 68, 0.4); }
+  50% { opacity: 0.72; text-shadow: 0 0 14px rgba(239, 68, 68, 0.7); }
+}
+
+.animate-pulse-glow {
+  animation: pulse-glow 2.4s ease-in-out infinite;
+}
+
+@keyframes scanline {
+  0% { transform: translateY(-120%); }
+  100% { transform: translateY(320%); }
+}
+
+.animate-scanline {
+  animation: scanline 5.5s linear infinite;
+}

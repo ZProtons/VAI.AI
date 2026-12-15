@@ -64,7 +64,12 @@ async def _emit(scan_id: str, stage: str, message: str, progress: int | None = N
 
 
 async def _persist_recon_targets(scan_id: str, items: list[dict], source: str) -> int:
-    """Upsert recon/httpx targets; returns number persisted."""
+    """Upsert recon/httpx targets; returns number newly created.
+
+    When a target row already exists and the new item carries a status_code
+    (i.e. httpx confirmed it live), the row is updated in place so
+    is_live / status_code / tech stay accurate.
+    """
     async with async_session() as db:
         n = 0
         for it in items:
@@ -77,7 +82,27 @@ async def _persist_recon_targets(scan_id: str, items: list[dict], source: str) -
                     Target.hostname == host,
                 )
             )
-            if existing.first():
+            existing_row = existing.first()
+            if existing_row:
+                # Refresh live fields when httpx reported a status code.
+                status_code = it.get("status_code")
+                if status_code is not None:
+                    # existing_row is a tuple; get id by index (first column is id)
+                    target_id = existing_row[0]
+                    # Get current ip by index (ip is column 2)
+                    current_ip = existing_row[2]
+                    await db.execute(
+                        Target.__table__.update()
+                        .where(Target.id == target_id)
+                        .values(
+                            status_code=status_code,
+                            title=it.get("title"),
+                            tech=it.get("tech") or [],
+                            is_live=True,
+                            ip=it.get("ip") or current_ip,
+                            source=source,
+                        )
+                    )
                 continue
             db.add(
                 Target(
@@ -167,22 +192,44 @@ async def run_pipeline(scan_id: str) -> None:
 
     used_llm = False
 
-    # ------------------------------------------------------------------
-    # 1. RECON PLANNER
-    # ------------------------------------------------------------------
-    await _emit(scan_id, "recon_planner", "Planning recon strategy", 5)
-    plan = await plan_recon(target, profile)
-    used_llm = used_llm or plan.get("_source") == "llm"
-    await _emit(
-        scan_id,
-        "recon_planner",
-        f"Recon plan ({plan.get('_source')}): tools={plan.get('tools')}",
-        10,
-        recon_plan=plan,
-    )
+    # Lab targets: skip subdomain recon entirely, go straight to vuln scanning.
+    is_lab = _is_lab_target(target)
+    if is_lab:
+        await _emit(
+            scan_id,
+            "recon_planner",
+            f"Lab target detected ({target}) — skipping subdomain recon, going straight to vuln scan",
+            10,
+            recon_plan={"skipped": True, "reason": "lab_target"},
+        )
 
     # ------------------------------------------------------------------
-    # 2. SUBDOMAIN RECON (subfinder + amass in parallel)
+    # 1. RECON PLANNER (skipped for lab targets)
+    # ------------------------------------------------------------------
+    if not is_lab:
+        await _emit(scan_id, "recon_planner", "Planning recon strategy", 5)
+        plan = await plan_recon(target, profile)
+        used_llm = used_llm or plan.get("_source") == "llm"
+        await _emit(
+            scan_id,
+            "recon_planner",
+            f"Recon plan ({plan.get('_source')}): tools={plan.get('tools')}",
+            10,
+            recon_plan=plan,
+        )
+    else:
+        # Minimal plan for lab targets — no subdomain tools, just httpx + katana
+        plan = {
+            "tools": [],
+            "subfinder_flags": [],
+            "amass_flags": [],
+            "run_katana": True,
+            "katana_depth": 3,
+            "rationale": "Lab target — skipping subdomain recon; direct vuln scan.",
+        }
+
+    # ------------------------------------------------------------------
+    # 2. SUBDOMAIN RECON (subfinder + amass in parallel) — SKIPPED for labs
     # ------------------------------------------------------------------
     async def stream_subfinder(line: str) -> None:
         host = line.strip()
@@ -198,31 +245,35 @@ async def run_pipeline(scan_id: str) -> None:
     subfinder_items: list[dict] = []
     amass_items: list[dict] = []
 
-    if "subfinder" in plan.get("tools", []) and available.get(settings.subfinder_path):
-        tool = SubfinderTool(on_line=stream_subfinder)
-        result = await tool.run(
-            domain=target, flags=plan.get("subfinder_flags")
-        )
-        subfinder_items = result.items or _lines_to_items(result.stdout, "subfinder")
-        await _emit(
-            scan_id,
-            "subfinder",
-            f"subfinder found {len(subfinder_items)} subdomains",
-            30,
-            count=len(subfinder_items),
-        )
+    if not is_lab:
+        # subfinder/amass need a bare domain, not a full URL or host:port.
+        recon_domain = _bare_domain(target)
 
-    if "amass" in plan.get("tools", []) and available.get(settings.amass_path):
-        tool = AmassTool(on_line=stream_amass)
-        result = await tool.run(domain=target, flags=plan.get("amass_flags"))
-        amass_items = result.items or _lines_to_items(result.stdout, "amass")
-        await _emit(
-            scan_id,
-            "amass",
-            f"amass found {len(amass_items)} subdomains",
-            45,
-            count=len(amass_items),
-        )
+        if "subfinder" in plan.get("tools", []) and available.get(settings.subfinder_path):
+            tool = SubfinderTool(on_line=stream_subfinder)
+            result = await tool.run(
+                domain=recon_domain, flags=plan.get("subfinder_flags")
+            )
+            subfinder_items = result.items or _lines_to_items(result.stdout, "subfinder")
+            await _emit(
+                scan_id,
+                "subfinder",
+                f"subfinder found {len(subfinder_items)} subdomains",
+                30,
+                count=len(subfinder_items),
+            )
+
+        if "amass" in plan.get("tools", []) and available.get(settings.amass_path):
+            tool = AmassTool(on_line=stream_amass)
+            result = await tool.run(domain=recon_domain, flags=plan.get("amass_flags"))
+            amass_items = result.items or _lines_to_items(result.stdout, "amass")
+            await _emit(
+                scan_id,
+                "amass",
+                f"amass found {len(amass_items)} subdomains",
+                45,
+                count=len(amass_items),
+            )
 
     # Merge and dedupe.
     merged_recon = _dedupe(subfinder_items + amass_items)
@@ -268,6 +319,14 @@ async def run_pipeline(scan_id: str) -> None:
         for t in it.get("tech") or []:
             if t and t not in tech:
                 tech.append(t)
+
+    # Ensure the original target URL (with path) is in live_hosts so nuclei
+    # tests the specific endpoint, not just the root.
+    target_url = target.strip()
+    if not target_url.startswith(("http://", "https://")):
+        target_url = f"http://{target_url}"
+    if target_url not in live_hosts:
+        live_hosts.append(target_url)
 
     # 3b. Optional katana crawl for interesting paths.
     interesting_paths: list[str] = []
@@ -637,10 +696,12 @@ def _dedupe(items: list[dict]) -> list[dict]:
 
 
 def _ensure_target_present(items: list[dict], target: str) -> list[dict]:
-    """Guarantee the target itself is in the probe set.
+    """Guarantee the target's host is in the probe set.
 
-    Subdomain enumeration finds nothing for IP:port targets, so we seed the
-    list with sensible probe forms of the target so httpx/nuclei still run.
+    Subdomain enumeration finds nothing for IP:port or URL-with-path targets,
+    so we seed the list with the bare host (and host:port when a non-default
+    port is given) so httpx still fingerprints it. The specific URL path is
+    added to live_hosts later for nuclei testing.
     """
     out = [dict(it) for it in items]
     existing = {(it.get("hostname") or "").strip() for it in out}
@@ -651,19 +712,54 @@ def _ensure_target_present(items: list[dict], target: str) -> list[dict]:
             existing.add(h)
             out.append({"hostname": h, "source": "target"})
 
-    # Normalise the target (strip a scheme, drop a trailing slash).
+    domain = _bare_domain(target)
+    _add(domain)
+
+    # host:port targets (e.g. 127.0.0.1:8080) need the explicit port probed.
     bare = target.strip()
     for prefix in ("http://", "https://"):
         if bare.startswith(prefix):
             bare = bare[len(prefix):]
-    bare = bare.rstrip("/")
-
-    _add(bare)
-    # If the target has no port, also add an explicit port so a web app on a
-    # non-default port is probed (httpx tries common ports by default).
-    if not re.match(r"^\d+$", bare.split(":")[-1]) or ":" not in bare:
+    bare = bare.split("/", 1)[0].rstrip("/")
+    if ":" in bare:
         _add(f"http://{bare}")
     return out
+
+
+def _is_lab_target(target: str) -> bool:
+    """Detect if target is a lab/challenge endpoint where recon is slow/unhelpful.
+
+    Returns True for known lab domains where we should skip subdomain
+    enumeration and go straight to vulnerability scanning.
+    """
+    lab_patterns = [
+        "labs.cai.do",
+        "labs.",
+        "challenge.",
+        "ctf.",
+        "hackme.",
+        "vuln.",
+    ]
+    bare = _bare_domain(target).lower()
+    for pattern in lab_patterns:
+        if pattern in bare:
+            return True
+    return False
+
+
+def _bare_domain(target: str) -> str:
+    """Extract the registrable domain host from a target.
+
+    Strips the scheme, path, and port so subfinder/amass receive a bare
+    domain. e.g. https://labs.cai.do/matchAndReplace.php -> labs.cai.do
+    """
+    bare = target.strip()
+    for prefix in ("http://", "https://"):
+        if bare.startswith(prefix):
+            bare = bare[len(prefix):]
+    bare = bare.split("/", 1)[0]  # drop path
+    bare = bare.split(":", 1)[0]  # drop port
+    return bare
 
 
 def _split_target_ports(target: str) -> tuple[str, list[str]]:

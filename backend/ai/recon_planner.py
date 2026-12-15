@@ -84,6 +84,13 @@ async def plan_recon(target: str, profile: str = "quick") -> dict:
             # tool (the LLM occasionally returns tools: []).
             if not data.get("tools"):
                 data["tools"] = list(_DEFAULT["tools"])
+            # Sanitize flags for quick/stealth profiles to avoid slow sources.
+            if profile in ("quick", "stealth"):
+                # Remove -all which enables all passive sources (very slow).
+                data["subfinder_flags"] = [f for f in data["subfinder_flags"] if f != "-all"]
+                # Force amass to passive-only in quick/stealth.
+                data["amass_flags"] = [f for f in data["amass_flags"] if f != "-active"]
+                data.setdefault("amass_flags", ["-passive"])
             data["_source"] = "llm"
             return data
     except LLMError as exc:

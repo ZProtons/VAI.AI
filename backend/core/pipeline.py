@@ -27,6 +27,7 @@ import tempfile
 from typing import Any
 
 from ..ai.finding_triage import triage_findings
+from ..ai.lab_solver import solve_lab
 from ..ai.recon_planner import plan_recon
 from ..ai.scan_strategist import plan_scan
 from ..ai.template_generator import generate_template
@@ -192,44 +193,35 @@ async def run_pipeline(scan_id: str) -> None:
 
     used_llm = False
 
-    # Lab targets: skip subdomain recon entirely, go straight to vuln scanning.
+    # Lab targets: use dedicated lab solver pipeline.
     is_lab = _is_lab_target(target)
     if is_lab:
         await _emit(
             scan_id,
-            "recon_planner",
-            f"Lab target detected ({target}) — skipping subdomain recon, going straight to vuln scan",
-            10,
-            recon_plan={"skipped": True, "reason": "lab_target"},
+            "lab_solver",
+            f"Lab target detected ({target}) — launching lab solver",
+            5,
         )
+        # Run the lab solver pipeline and return early.
+        await _run_lab_solver(scan_id, target, available, profile)
+        return
 
     # ------------------------------------------------------------------
     # 1. RECON PLANNER (skipped for lab targets)
     # ------------------------------------------------------------------
-    if not is_lab:
-        await _emit(scan_id, "recon_planner", "Planning recon strategy", 5)
-        plan = await plan_recon(target, profile)
-        used_llm = used_llm or plan.get("_source") == "llm"
-        await _emit(
-            scan_id,
-            "recon_planner",
-            f"Recon plan ({plan.get('_source')}): tools={plan.get('tools')}",
-            10,
-            recon_plan=plan,
-        )
-    else:
-        # Minimal plan for lab targets — no subdomain tools, just httpx + katana
-        plan = {
-            "tools": [],
-            "subfinder_flags": [],
-            "amass_flags": [],
-            "run_katana": True,
-            "katana_depth": 3,
-            "rationale": "Lab target — skipping subdomain recon; direct vuln scan.",
-        }
+    await _emit(scan_id, "recon_planner", "Planning recon strategy", 5)
+    plan = await plan_recon(target, profile)
+    used_llm = used_llm or plan.get("_source") == "llm"
+    await _emit(
+        scan_id,
+        "recon_planner",
+        f"Recon plan ({plan.get('_source')}): tools={plan.get('tools')}",
+        10,
+        recon_plan=plan,
+    )
 
     # ------------------------------------------------------------------
-    # 2. SUBDOMAIN RECON (subfinder + amass in parallel) — SKIPPED for labs
+    # 2. SUBDOMAIN RECON (subfinder + amass in parallel)
     # ------------------------------------------------------------------
     async def stream_subfinder(line: str) -> None:
         host = line.strip()
@@ -245,35 +237,34 @@ async def run_pipeline(scan_id: str) -> None:
     subfinder_items: list[dict] = []
     amass_items: list[dict] = []
 
-    if not is_lab:
-        # subfinder/amass need a bare domain, not a full URL or host:port.
-        recon_domain = _bare_domain(target)
+    # subfinder/amass need a bare domain, not a full URL or host:port.
+    recon_domain = _bare_domain(target)
 
-        if "subfinder" in plan.get("tools", []) and available.get(settings.subfinder_path):
-            tool = SubfinderTool(on_line=stream_subfinder)
-            result = await tool.run(
-                domain=recon_domain, flags=plan.get("subfinder_flags")
-            )
-            subfinder_items = result.items or _lines_to_items(result.stdout, "subfinder")
-            await _emit(
-                scan_id,
-                "subfinder",
-                f"subfinder found {len(subfinder_items)} subdomains",
-                30,
-                count=len(subfinder_items),
-            )
+    if "subfinder" in plan.get("tools", []) and available.get(settings.subfinder_path):
+        tool = SubfinderTool(on_line=stream_subfinder)
+        result = await tool.run(
+            domain=recon_domain, flags=plan.get("subfinder_flags")
+        )
+        subfinder_items = result.items or _lines_to_items(result.stdout, "subfinder")
+        await _emit(
+            scan_id,
+            "subfinder",
+            f"subfinder found {len(subfinder_items)} subdomains",
+            30,
+            count=len(subfinder_items),
+        )
 
-        if "amass" in plan.get("tools", []) and available.get(settings.amass_path):
-            tool = AmassTool(on_line=stream_amass)
-            result = await tool.run(domain=recon_domain, flags=plan.get("amass_flags"))
-            amass_items = result.items or _lines_to_items(result.stdout, "amass")
-            await _emit(
-                scan_id,
-                "amass",
-                f"amass found {len(amass_items)} subdomains",
-                45,
-                count=len(amass_items),
-            )
+    if "amass" in plan.get("tools", []) and available.get(settings.amass_path):
+        tool = AmassTool(on_line=stream_amass)
+        result = await tool.run(domain=recon_domain, flags=plan.get("amass_flags"))
+        amass_items = result.items or _lines_to_items(result.stdout, "amass")
+        await _emit(
+            scan_id,
+            "amass",
+            f"amass found {len(amass_items)} subdomains",
+            45,
+            count=len(amass_items),
+        )
 
     # Merge and dedupe.
     merged_recon = _dedupe(subfinder_items + amass_items)
@@ -858,6 +849,218 @@ async def _publish_log(scan_id: str, tool: str, line: str) -> None:
     """Async version used where a coroutine is required."""
     if line and line.strip():
         await event_bus.publish(scan_id, "log", tool=tool, line=str(line)[:300])
+
+
+async def _run_lab_solver(
+    scan_id: str,
+    target: str,
+    available: dict[str, bool],
+    profile: str,
+) -> None:
+    """Lightweight lab solver pipeline:
+    
+    1. httpx - confirm target is live + get tech
+    2. katana (depth=1) - find related challenge endpoints
+    3. AI lab detection - identify vulnerability type from URL patterns
+    4. Generate targeted exploit template
+    5. Run exploit verification with nuclei
+    6. Report solution with proof
+    """
+    from ..tools.katana import KatanaTool
+    from ..tools.nuclei import NucleiTool, save_template, resolve_template_paths
+    
+    # Ensure target URL has scheme
+    target_url = target.strip()
+    if not target_url.startswith(("http://", "https://")):
+        target_url = f"https://{target_url}"
+    
+    base_url = target_url.rsplit("/", 1)[0] if "/" in target_url.split("://", 1)[-1] else target_url
+    
+    # ------------------------------------------------------------------
+    # 1. httpx — confirm live + tech fingerprint
+    # ------------------------------------------------------------------
+    await _emit(scan_id, "lab_httpx", "Probing target for live status & tech", 15)
+    hosts_file = _write_targets_file([{"hostname": target_url}], "hostname")
+    tool = HttpxTool(on_line=lambda line: _publish_log(scan_id, "lab_httpx", line))
+    result = await tool.run(hosts_file=hosts_file, flags=["-status-code", "-tech-detect", "-follow-redirects"])
+    live_items = result.items or []
+    
+    if not live_items:
+        await _emit(scan_id, "lab_httpx", "Target not reachable", 20, live=0)
+        await _finish_lab_scan(scan_id, target, "failed", "Target not reachable")
+        return
+    
+    live_item = live_items[0]
+    tech = live_item.get("tech") or []
+    title = live_item.get("title")
+    
+    # Persist the live target
+    await _persist_recon_targets(scan_id, live_items, "httpx")
+    await event_bus.publish(
+        scan_id,
+        "targets",
+        targets=[{"hostname": live_item.get("url") or live_item.get("hostname")}],
+        total=1,
+    )
+    
+    await _emit(
+        scan_id,
+        "lab_httpx",
+        f"Target live: {live_item.get('url')} (tech: {', '.join(tech) or 'none'})",
+        20,
+        live=1,
+    )
+    
+    # ------------------------------------------------------------------
+    # 2. katana (depth=1) — discover challenge endpoints quickly
+    # ------------------------------------------------------------------
+    interesting_paths: list[str] = [target_url]
+    if available.get(settings.katana_path):
+        await _emit(scan_id, "lab_katana", "Crawling for challenge endpoints (depth=1)", 30)
+        katana_file = _write_targets_file([{"url": target_url}], "url")
+        katana_tool = KatanaTool(on_line=lambda line: _publish_log(scan_id, "lab_katana", line))
+        katana_result = await katana_tool.run(hosts_file=katana_file, depth=1)
+        for it in katana_result.items:
+            u = it.get("url")
+            if u and u not in interesting_paths:
+                interesting_paths.append(u)
+        await _emit(
+            scan_id,
+            "lab_katana",
+            f"Discovered {len(interesting_paths)} endpoints",
+            40,
+            paths=len(interesting_paths),
+        )
+    
+    # ------------------------------------------------------------------
+    # 3. AI Lab Detection + Exploit Generation
+    # ------------------------------------------------------------------
+    await _emit(scan_id, "lab_detect", "Analyzing endpoints for lab vulnerability type", 50)
+    lab_result = await solve_lab(
+        target=target_url,
+        endpoints=interesting_paths,
+        title=title or "",
+        tech=tech,
+        base_url=base_url,
+    )
+    
+    lab_type = lab_result.get("lab_type", "generic")
+    detection = lab_result.get("detection", {})
+    exploit_template = lab_result.get("exploit_template")
+    explanation = lab_result.get("explanation", "")
+    solved = lab_result.get("solved", False)
+    
+    await _emit(
+        scan_id,
+        "lab_detect",
+        f"Lab type: {lab_type} (confidence={detection.get('confidence', 0):.0%})",
+        60,
+        lab_type=lab_type,
+        target_endpoint=detection.get("target_endpoint"),
+        target_parameter=detection.get("target_parameter"),
+    )
+    
+    if not solved or not exploit_template:
+        await _emit(scan_id, "lab_exploit", "No specific exploit template generated", 70)
+        await _finish_lab_scan(scan_id, target, "partial", f"Detected {lab_type} but no exploit generated")
+        return
+    
+    # ------------------------------------------------------------------
+    # 4. Save & Run Exploit Template
+    # ------------------------------------------------------------------
+    await _emit(scan_id, "lab_exploit", f"Running exploit verification for {lab_type}", 75)
+    
+    template_path = save_template(exploit_template, name=f"lab-{lab_type}-proof", source="lab_solver")
+    log.info("Saved exploit template to %s", template_path)
+    log.info("Template content: %s", exploit_template[:500])
+    
+    # Run nuclei with the exploit template against the BASE URL (template contains full path)
+    exploit_hosts_file = _write_targets_file([{"url": base_url}], "url")
+    nuclei_tool = NucleiTool(on_line=lambda line: _publish_log(scan_id, "lab_exploit", line))
+    exploit_result = await nuclei_tool.run(
+        targets_file=exploit_hosts_file,
+        templates=[str(template_path)],
+        flags=["-rate-limit", "50", "-c", "10"],
+    )
+    
+    log.info("Nuclei result: success=%s, items=%d, stdout=%s, stderr=%s",
+             exploit_result.success, len(exploit_result.items or []),
+             exploit_result.stdout[:200] if exploit_result.stdout else None,
+             exploit_result.stderr[:200] if exploit_result.stderr else None)
+    
+    exploit_findings = exploit_result.items or []
+    
+    if exploit_findings:
+        await _emit(
+            scan_id,
+            "lab_exploit",
+            f"EXPLOIT VERIFIED: {len(exploit_findings)} proof finding(s)",
+            90,
+            findings=[{
+                "template_id": f.get("template_id"),
+                "severity": f.get("severity"),
+                "matched_at": f.get("matched_at"),
+                "extracted": f.get("extracted"),
+            } for f in exploit_findings],
+        )
+        # Persist the exploit findings
+        await _persist_findings(scan_id, exploit_findings)
+        status = "solved"
+        message = f"Lab solved: {lab_type} verified with proof"
+    else:
+        await _emit(scan_id, "lab_exploit", "Exploit template ran but no proof found", 85)
+        status = "attempted"
+        message = f"Lab type {lab_type} detected but exploit verification failed"
+    
+    await _finish_lab_scan(scan_id, target, status, message, lab_type, explanation, exploit_findings)
+
+
+async def _finish_lab_scan(
+    scan_id: str,
+    target: str,
+    status: str,
+    message: str,
+    lab_type: str = "",
+    explanation: str = "",
+    findings: list | None = None,
+) -> None:
+    """Finalize lab scan and update DB."""
+    from ..database import async_session, Scan
+    from .reports import generate_report
+    
+    async with async_session() as db:
+        scan = await db.get(Scan, scan_id)
+        if scan:
+            scan.status = "completed"
+            scan.progress = 100
+            scan.current_stage = "lab_report"
+            scan.llm_used = True
+            from datetime import datetime, timezone
+            scan.finished_at = datetime.now(timezone.utc)
+            await db.commit()
+    
+    # Generate report
+    report_meta = await generate_report(scan_id)
+    
+    await _emit(
+        scan_id,
+        "lab_report",
+        message,
+        100,
+        status=status,
+        lab_type=lab_type,
+        explanation=explanation,
+        findings=findings or [],
+        report=report_meta,
+    )
+    await event_bus.publish(
+        scan_id,
+        "done",
+        status="completed",
+        llm_used=True,
+        finding_count=len(findings) if findings else 0,
+    )
+    log.info("lab solver complete for %s: %s", scan_id, status)
 
 
 async def stop_scan(scan_id: str) -> bool:

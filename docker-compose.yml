@@ -1,0 +1,53 @@
+# VAI.AI — AI Vulnerability Scanner
+# Full-stack: FastAPI backend + React/TS frontend + security toolchain.
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: vai
+      POSTGRES_PASSWORD: vai
+      POSTGRES_DB: vai
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "vai"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file:
+      - .env
+    environment:
+      # Override the SQLite default with Postgres when the db service is up.
+      DATABASE_URL: postgresql+asyncpg://vai:vai@db:5432/vai
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    volumes:
+      # Keep generated reports and AI templates on the host.
+      - ./reports:/app/reports
+      - ./nuclei_templates:/app/nuclei_templates
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    depends_on:
+      - backend
+    ports:
+      - "5173:5173"
+    restart: unless-stopped
+
+volumes:
+  pgdata:
